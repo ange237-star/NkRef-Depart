@@ -178,7 +178,180 @@ namespace nkref {
 				}
 			}
 
-			void MirrorSelected(bool axisX) {
+			// Types d'alignement des images selectionnes
+			enum class NkRefAlign {
+				Left,
+				Right,
+				Top,
+				Bottom,
+				CenterHorizontal,
+				CenterVertical,
+
+			};
+
+			// Calcule reelle d'une image
+			static void GetBounds(NkRefItem &it,
+			       float32 &left,
+				   float32 &right,
+				   float32 &top,
+				   float32 &bottom)
+			 {
+				 NkVec2f corners[4];
+				 Corners(it,corners);
+				 left=right=corners[0].x;
+				 top=bottom=corners[0].y;
+				 for(int32 i=1; i<4;++i){
+					if(corners[i].x < left) left=corners[i].x;
+					if(corners[i].x < right) right=corners[i].x;
+					if(corners[i].y < top) top=corners[i].y;
+					if(corners[i].y < bottom) bottom=corners[i].y;
+				 }
+			}
+			// Aligne toutes les images selectionnees par rapport a l'image de reference
+			bool AlignSelected (NkRefAlign Alignement) {
+				if(HasSelection())
+				return false;
+
+				int32 reference= -1;
+				if(active >=0 && active < (int32)items.Size() && items[(usize)active].selected ){
+					reference = active;
+
+				}else{
+					for(usize i=0; i<items.Size(); ++i){
+						if(items[i].selected){
+							reference= (int32)i;
+							break;
+						}
+					}
+				}
+				if(reference < 0)
+				 return false;
+				float32 refLeft, refRight, refTop, refBottom;
+				GetBounds(items[(usize)reference], refLeft, refRight, refTop, refBottom);
+				const  float32 refCenterX = (refLeft+refRight)*0.5f;
+				const float32 refCenterY = (refTop+refBottom)*0.5f;
+
+				bool changed = false;
+				for (usize i = 0; i < items.Size(); ++i) {
+                   NkRefItem &it = items[i];
+
+				   if (!it.selected || (int32)i == reference)
+                     continue;
+
+                  float32 left, right, top, bottom;
+
+                  GetBounds(it, left, right, top, bottom);
+                  float32 dx = 0.0f;
+                  float32 dy = 0.0f;
+
+				    switch (Alignement) {
+                     case NkRefAlign::Left:
+                        dx = refLeft - left;
+                        break;
+
+                     case NkRefAlign::Right:
+                        dx = refRight - right;
+                        break;
+					 case NkRefAlign::Top:
+                        dy = refTop - top;
+                        break;
+
+                     case NkRefAlign::Bottom:
+                        dy = refBottom - bottom;
+                        break;
+
+                     case NkRefAlign::CenterHorizontal:
+                        dx = refCenterX - (left + right) * 0.5f;
+                        break;
+
+                     case NkRefAlign::CenterVertical:
+                        dy = refCenterY - (top + bottom) * 0.5f;
+                        break;
+					}
+				   it.pos.x += dx;
+                   it.pos.y += dy;
+                   changed = true;
+				}
+				 return changed;
+			}
+			// Distribue les images sélectionnées horizontalement.
+			// Les images extrêmes restent à leur position.
+			bool DistributeHorizontal() {
+				NkVector<int32> indices;
+
+				for (usize i = 0; i < items.Size(); ++i) {
+					if (items[i].selected)
+						indices.PushBack((int32)i);
+				}
+
+				if (indices.Size() < 3)
+					return false;
+
+				// Tri des images selon leur bord gauche.
+				for (usize i = 1; i < indices.Size(); ++i) {
+					const int32 value = indices[i];
+					float32 l, r, t, b;
+					GetBounds(items[(usize)value], l, r, t, b);
+
+					usize j = i;
+
+					while (j > 0) {
+						float32 pl, pr, pt, pb;
+						GetBounds(items[(usize)indices[j - 1]], pl, pr, pt, pb);
+
+						if (pl <= l)
+							break;
+
+						indices[j] = indices[j - 1];
+						--j;
+					}
+
+					indices[j] = value;
+				}
+
+				// Mesure de la largeur totale occupée.
+				float32 totalWidth = 0.0f;
+				float32 firstLeft = 0.0f;
+				float32 lastRight = 0.0f;
+
+				for (usize i = 0; i < indices.Size(); ++i) {
+					float32 l, r, t, b;
+					GetBounds(items[(usize)indices[i]], l, r, t, b);
+
+					totalWidth += r - l;
+
+					if (i == 0)
+						firstLeft = l;
+
+					if (i == indices.Size() - 1)
+						lastRight = r;
+				}
+
+				const float32 gap =
+					(lastRight - firstLeft - totalWidth) /
+					(float32)(indices.Size() - 1);
+
+				// Repositionnement en conservant les extrêmes.
+				float32 nextLeft = firstLeft;
+
+				for (usize i = 0; i < indices.Size(); ++i) {
+					NkRefItem &it = items[(usize)indices[i]];
+
+					float32 l, r, t, b;
+					GetBounds(it, l, r, t, b);
+
+					if (i > 0 && i < indices.Size() - 1)
+						it.pos.x += nextLeft - l;
+
+					nextLeft += (r - l) + gap;
+				}
+
+				return true;
+			}
+
+
+
+ 		void MirrorSelected(bool axisX) {
 				for (usize i = 0; i < items.Size(); ++i) {
 					if (items[i].selected) {
 						if (axisX)
