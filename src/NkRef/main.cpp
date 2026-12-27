@@ -1056,7 +1056,30 @@ int nkmain(const NkEntryState &state) {
 		NkPrintfSortie("[NkRef] planche enregistree -> %s (%u octets)\n", path.CStr(), (unsigned)out.Size());
 		return true;
 	};
+    const char *kSecours = "nkref_secours.nkref";
+    float32 secoursTimer = 0.0f;
+    bool proposerSecours = NkFile::Exists(kSecours);
 
+    auto ecrireSecours = [&]() {
+	    NkVector<uint8> out;
+	    NkVector<nkref::NkRefFileImage> imgs;
+	    for (usize i = 0; i < sources.Size(); ++i) {
+		    nkref::NkRefFileImage im;
+		    im.data = sources[i].Data();
+		    im.size = sources[i].Size();
+		    imgs.PushBack(im);
+	    }
+	    nkref::NkRefSerialize(out, board, imgs.Data(), view, darkTheme, showGrid);
+	    NkVector<nk_uint8> bytes;
+	    bytes.Resize(out.Size());
+	    for (usize i = 0; i < out.Size(); ++i)
+		   bytes[i] = out[i];
+	    // garder la copie précédente au cas où l'écriture serait interrompue
+	    NkVector<nk_uint8> ancien = NkFile::ReadAllBytes(kSecours);
+	    if (!ancien.Empty())
+		    NkFile::WriteAllBytes("nkref_secours.bak", ancien);
+	    NkFile::WriteAllBytes(kSecours, bytes);
+    };
 	auto doSaveAs = [&]() {
 		NkDialogResult res = NkDialogs::SaveFileDialog("nkref", "Enregistrer la planche");
 		if (res.confirmed && !res.path.Empty())
@@ -1874,6 +1897,13 @@ int nkmain(const NkEntryState &state) {
 						ApplyGuiTheme(gui, darkTheme);
 					}
 					nkgui::EndPanel(gui);
+					if (boardDirty && !proposerSecours && mode == NkMode::Idle) {
+						secoursTimer += dt;
+						if (secoursTimer >= 30.0f) {
+							ecrireSecours();
+							secoursTimer = 0.0f;
+						}
+					}
 				}
 			} else if (ctxSub == 3 && board.active >= 0 && board.active < (int32)board.items.Size()) {
 				const nkgui::NkRect sr{ctxMenuPix.x + kMenuW, ctxMenuPix.y, kSubW, kSubH};
