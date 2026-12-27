@@ -169,6 +169,9 @@ namespace nkref {
 			}
 
 			// ── Opérations sur la sélection ─────────────────────────────────
+			// Déplacement : PAS de snapshot interne car appelé à chaque frame
+			// d'un glisser souris. La glue appelle SaveUndoSnapshot() UNE fois au
+			// début du glisser (ou avant un NK_AGENT_MOVE).
 			void MoveSelected(const NkVec2f &worldDelta) {
 				for (usize i = 0; i < items.Size(); ++i) {
 					if (items[i].selected) {
@@ -189,169 +192,286 @@ namespace nkref {
 
 			};
 
-			// Calcule reelle d'une image
-			static void GetBounds(NkRefItem &it,
+			// Calcule la boîte englobante réelle d'une image (coins monde tournés,
+			// donc rotation comprise). Bords extrêmes : min pour left/top, MAX
+			// pour right/bottom (corrigé pour le jalon 4).
+			static void GetBounds(const NkRefItem &it,
 			       float32 &left,
 				   float32 &right,
 				   float32 &top,
 				   float32 &bottom)
 			 {
 				 NkVec2f corners[4];
-				 Corners(it,corners);
-				 left=right=corners[0].x;
-				 top=bottom=corners[0].y;
-				 for(int32 i=1; i<4;++i){
-					if(corners[i].x < left) left=corners[i].x;
-					if(corners[i].x < right) right=corners[i].x;
-					if(corners[i].y < top) top=corners[i].y;
-					if(corners[i].y < bottom) bottom=corners[i].y;
+				 Corners(it, corners);
+				 left = right = corners[0].x;
+				 top = bottom = corners[0].y;
+				 for (int32 i = 1; i < 4; ++i) {
+					if (corners[i].x < left) left = corners[i].x;
+					if (corners[i].x > right) right = corners[i].x;
+					if (corners[i].y < top) top = corners[i].y;
+					if (corners[i].y > bottom) bottom = corners[i].y;
 				 }
 			}
+
 			// Aligne toutes les images selectionnees par rapport a l'image de reference
-			bool AlignSelected (NkRefAlign Alignement) {
-				if(HasSelection())
-				return false;
+			// (active, ou la premiere selectionnee a defaut). Sans selection : false.
+			bool AlignSelected(NkRefAlign alignement) {
+				if (!HasSelection())
+					return false;
 
-				int32 reference= -1;
-				if(active >=0 && active < (int32)items.Size() && items[(usize)active].selected ){
+				int32 reference = -1;
+				if (active >= 0 && active < (int32)items.Size() && items[(usize)active].selected) {
 					reference = active;
-
-				}else{
-					for(usize i=0; i<items.Size(); ++i){
-						if(items[i].selected){
-							reference= (int32)i;
+				} else {
+					for (usize i = 0; i < items.Size(); ++i) {
+						if (items[i].selected) {
+							reference = (int32)i;
 							break;
 						}
 					}
 				}
-				if(reference < 0)
-				 return false;
+				if (reference < 0)
+					return false;
+
 				float32 refLeft, refRight, refTop, refBottom;
 				GetBounds(items[(usize)reference], refLeft, refRight, refTop, refBottom);
-				const  float32 refCenterX = (refLeft+refRight)*0.5f;
-				const float32 refCenterY = (refTop+refBottom)*0.5f;
+				const float32 refCenterX = (refLeft + refRight) * 0.5f;
+				const float32 refCenterY = (refTop + refBottom) * 0.5f;
 
+				// Calcule d'abord les deltas : si rien ne bouge vraiment, on ne
+				// remplit pas la pile d'annulation avec un faux geste.
+				NkVector<NkVec2f> deltas;
+				for (usize i = 0; i < items.Size(); ++i)
+					deltas.PushBack({0.0f, 0.0f});
 				bool changed = false;
 				for (usize i = 0; i < items.Size(); ++i) {
-                   NkRefItem &it = items[i];
-
-				   if (!it.selected || (int32)i == reference)
-                     continue;
-
-                  float32 left, right, top, bottom;
-
-                  GetBounds(it, left, right, top, bottom);
-                  float32 dx = 0.0f;
-                  float32 dy = 0.0f;
-
-				    switch (Alignement) {
-                     case NkRefAlign::Left:
-                        dx = refLeft - left;
-                        break;
-
-                     case NkRefAlign::Right:
-                        dx = refRight - right;
-                        break;
-					 case NkRefAlign::Top:
-                        dy = refTop - top;
-                        break;
-
-                     case NkRefAlign::Bottom:
-                        dy = refBottom - bottom;
-                        break;
-
-                     case NkRefAlign::CenterHorizontal:
-                        dx = refCenterX - (left + right) * 0.5f;
-                        break;
-
-                     case NkRefAlign::CenterVertical:
-                        dy = refCenterY - (top + bottom) * 0.5f;
-                        break;
+					const NkRefItem &it = items[i];
+					if (!it.selected || (int32)i == reference)
+						continue;
+					float32 left, right, top, bottom;
+					GetBounds(it, left, right, top, bottom);
+					float32 dx = 0.0f, dy = 0.0f;
+					switch (alignement) {
+						case NkRefAlign::Left:              dx = refLeft - left; break;
+						case NkRefAlign::Right:             dx = refRight - right; break;
+						case NkRefAlign::Top:               dy = refTop - top; break;
+						case NkRefAlign::Bottom:            dy = refBottom - bottom; break;
+						case NkRefAlign::CenterHorizontal:  dx = refCenterX - (left + right) * 0.5f; break;
+						case NkRefAlign::CenterVertical:    dy = refCenterY - (top + bottom) * 0.5f; break;
 					}
-				   it.pos.x += dx;
-                   it.pos.y += dy;
-                   changed = true;
+					if (dx < -0.0001f || dx > 0.0001f || dy < -0.0001f || dy > 0.0001f)
+						changed = true;
+					deltas[i] = {dx, dy};
 				}
-				 return changed;
+				if (!changed)
+					return false;
+
+				SaveUndoSnapshot();
+				for (usize i = 0; i < items.Size(); ++i) {
+					items[i].pos.x += deltas[i].x;
+					items[i].pos.y += deltas[i].y;
+				}
+				return true;
 			}
+
 			// Distribue les images sélectionnées horizontalement.
 			// Les images extrêmes restent à leur position.
 			bool DistributeHorizontal() {
 				NkVector<int32> indices;
-
-				for (usize i = 0; i < items.Size(); ++i) {
+				for (usize i = 0; i < items.Size(); ++i)
 					if (items[i].selected)
 						indices.PushBack((int32)i);
-				}
-
 				if (indices.Size() < 3)
 					return false;
 
-				// Tri des images selon leur bord gauche.
+				// Tri des images selon leur bord gauche (insertion).
 				for (usize i = 1; i < indices.Size(); ++i) {
 					const int32 value = indices[i];
 					float32 l, r, t, b;
 					GetBounds(items[(usize)value], l, r, t, b);
-
 					usize j = i;
-
 					while (j > 0) {
 						float32 pl, pr, pt, pb;
 						GetBounds(items[(usize)indices[j - 1]], pl, pr, pt, pb);
-
 						if (pl <= l)
 							break;
-
 						indices[j] = indices[j - 1];
 						--j;
 					}
-
 					indices[j] = value;
 				}
 
-				// Mesure de la largeur totale occupée.
-				float32 totalWidth = 0.0f;
-				float32 firstLeft = 0.0f;
-				float32 lastRight = 0.0f;
-
+				float32 totalWidth = 0.0f, firstLeft = 0.0f, lastRight = 0.0f;
 				for (usize i = 0; i < indices.Size(); ++i) {
 					float32 l, r, t, b;
 					GetBounds(items[(usize)indices[i]], l, r, t, b);
-
 					totalWidth += r - l;
-
 					if (i == 0)
 						firstLeft = l;
-
 					if (i == indices.Size() - 1)
 						lastRight = r;
 				}
-
 				const float32 gap =
-					(lastRight - firstLeft - totalWidth) /
-					(float32)(indices.Size() - 1);
+					(lastRight - firstLeft - totalWidth) / (float32)(indices.Size() - 1);
 
-				// Repositionnement en conservant les extrêmes.
+				NkVector<NkVec2f> newPos;
 				float32 nextLeft = firstLeft;
-
 				for (usize i = 0; i < indices.Size(); ++i) {
-					NkRefItem &it = items[(usize)indices[i]];
-
 					float32 l, r, t, b;
-					GetBounds(it, l, r, t, b);
-
+					GetBounds(items[(usize)indices[i]], l, r, t, b);
+					NkVec2f p = items[(usize)indices[i]].pos;
 					if (i > 0 && i < indices.Size() - 1)
-						it.pos.x += nextLeft - l;
-
+						p.x += nextLeft - l;
+					newPos.PushBack(p);
 					nextLeft += (r - l) + gap;
 				}
-
+				bool changed = false;
+				for (usize i = 0; i < indices.Size(); ++i) {
+					const NkVec2f &a = items[(usize)indices[i]].pos;
+					if (a.x < newPos[i].x - 0.0001f || a.x > newPos[i].x + 0.0001f)
+						changed = true;
+				}
+				if (!changed)
+					return false;
+				SaveUndoSnapshot();
+				for (usize i = 0; i < indices.Size(); ++i)
+					items[(usize)indices[i]].pos = newPos[i];
 				return true;
+			}
+
+			// Distribue les images sélectionnées verticalement (bords haut, haut
+			// monde = Y le plus petit). Les images extrêmes restent en place.
+			bool DistributeVertical() {
+				NkVector<int32> indices;
+				for (usize i = 0; i < items.Size(); ++i)
+					if (items[i].selected)
+						indices.PushBack((int32)i);
+				if (indices.Size() < 3)
+					return false;
+
+				// Tri selon le bord haut (Y croissant = de haut en bas).
+				for (usize i = 1; i < indices.Size(); ++i) {
+					const int32 value = indices[i];
+					float32 l, r, t, b;
+					GetBounds(items[(usize)value], l, r, t, b);
+					usize j = i;
+					while (j > 0) {
+						float32 pl, pr, pt, pb;
+						GetBounds(items[(usize)indices[j - 1]], pl, pr, pt, pb);
+						if (pt <= t)
+							break;
+						indices[j] = indices[j - 1];
+						--j;
+					}
+					indices[j] = value;
+				}
+
+				float32 totalHeight = 0.0f, firstTop = 0.0f, lastBottom = 0.0f;
+				for (usize i = 0; i < indices.Size(); ++i) {
+					float32 l, r, t, b;
+					GetBounds(items[(usize)indices[i]], l, r, t, b);
+					totalHeight += b - t;
+					if (i == 0)
+						firstTop = t;
+					if (i == indices.Size() - 1)
+						lastBottom = b;
+				}
+				const float32 gap =
+					(lastBottom - firstTop - totalHeight) / (float32)(indices.Size() - 1);
+
+				NkVector<NkVec2f> newPos;
+				float32 nextTop = firstTop;
+				for (usize i = 0; i < indices.Size(); ++i) {
+					float32 l, r, t, b;
+					GetBounds(items[(usize)indices[i]], l, r, t, b);
+					NkVec2f p = items[(usize)indices[i]].pos;
+					if (i > 0 && i < indices.Size() - 1)
+						p.y += nextTop - t;
+					newPos.PushBack(p);
+					nextTop += (b - t) + gap;
+				}
+				bool changed = false;
+				for (usize i = 0; i < indices.Size(); ++i) {
+					const NkVec2f &a = items[(usize)indices[i]].pos;
+					if (a.y < newPos[i].y - 0.0001f || a.y > newPos[i].y + 0.0001f)
+						changed = true;
+				}
+				if (!changed)
+					return false;
+				SaveUndoSnapshot();
+				for (usize i = 0; i < indices.Size(); ++i)
+					items[(usize)indices[i]].pos = newPos[i];
+				return true;
+			}
+
+			/// Redimensionnement uniforme au clavier (Ctrl+= / Ctrl+-) autour du
+			/// centre de chaque image sélectionnée.
+			bool ScaleSelected(float32 factor) {
+				if (!HasSelection() || factor <= 0.0f)
+					return false;
+				SaveUndoSnapshot();
+				for (usize i = 0; i < items.Size(); ++i) {
+					if (!items[i].selected)
+						continue;
+					float32 s = items[i].scale * factor;
+					if (s < 0.05f) s = 0.05f;
+					if (s > 50.0f) s = 50.0f;
+					items[i].scale = s;
+				}
+				return true;
+			}
+
+			// ── Annulation (Ctrl+Z) ──────────────────────────────────────────
+			// Une photo du modèle AVANT le geste. La glue réaligne ses textures
+			// et ses octets source par `id` après `Undo()` (voir main.cpp).
+			struct NkRefUndoState {
+				NkVector<NkRefItem> items;
+				NkVector<NkRefStroke> strokes;
+				int32 active = -1;
+			};
+
+			static constexpr usize kMaxUndo = 50;
+
+			void SaveUndoSnapshot() {
+				if (mUndoStack.Size() >= kMaxUndo)
+					mUndoStack.RemoveAt(0);
+				NkRefUndoState st;
+				st.items = items;
+				st.strokes = strokes;
+				st.active = active;
+				mUndoStack.PushBack(st);
+			}
+
+			bool CanUndo() const { return !mUndoStack.Empty(); }
+
+			bool Undo() {
+				if (mUndoStack.Empty())
+					return false;
+				const NkRefUndoState st = mUndoStack[mUndoStack.Size() - 1];
+				mUndoStack.RemoveAt(mUndoStack.Size() - 1);
+				items = st.items;
+				strokes = st.strokes;
+				active = st.active;
+				if (active >= (int32)items.Size())
+					active = -1;
+				return true;
+			}
+
+			void ClearUndo() { mUndoStack.Clear(); }
+
+			/// Réattribue des identifiants uniques (après ouverture d'un .nkref,
+			/// où l'identifiant n'est pas sérialisé : sinon tous les items auraient id=0).
+			void ReindexIds() {
+				for (usize i = 0; i < items.Size(); ++i)
+					items[i].id = mNextId++;
 			}
 
 
 
  		void MirrorSelected(bool axisX) {
+				if (!HasSelection())
+					return;
+				SaveUndoSnapshot();
 				for (usize i = 0; i < items.Size(); ++i) {
 					if (items[i].selected) {
 						if (axisX)
@@ -370,6 +490,9 @@ namespace nkref {
 				for (int32 i = 0; i < (int32)items.Size(); ++i)
 					if (items[(usize)i].selected)
 						removed.PushBack(i);
+				if (removed.Empty())
+					return;
+				SaveUndoSnapshot();
 				for (int32 k = (int32)removed.Size() - 1; k >= 0; --k)
 					items.RemoveAt((usize)removed[(usize)k]);
 				active = -1;
@@ -384,6 +507,7 @@ namespace nkref {
 				const int32 other = up ? active + 1 : active - 1;
 				if (other < 0 || other >= (int32)items.Size())
 					return -1;
+				SaveUndoSnapshot();
 				NkRefItem tmp = items[(usize)active];
 				items[(usize)active] = items[(usize)other];
 				items[(usize)other] = tmp;
@@ -410,6 +534,7 @@ namespace nkref {
 						idx.PushBack((int32)i);
 				if (idx.Size() < 2)
 					return;
+				SaveUndoSnapshot();
 
 				// AABB (monde) de chaque item + centroïde + aire totale.
 				NkVector<NkVec2f> dims;
@@ -539,6 +664,7 @@ namespace nkref {
 
 		private:
 			uint32 mNextId = 1;
+			NkVector<NkRefUndoState> mUndoStack;
 	};
 
 } // namespace nkref
