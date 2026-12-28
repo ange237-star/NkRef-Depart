@@ -324,6 +324,7 @@ namespace {
 			ScaleHook scaleHooks[kMax];
 			int32 scaleCount = 0;
 			int32 autosaveFrame = -1; ///< NK_AGENT_AUTOSAVE=n : écrit la copie de secours à la frame n
+			int32 selectAllFrame = -1; ///< NK_AGENT_SELECTALL=n : sélectionne toutes les images à la frame n
 
 			/// Lit « n:px:py:chemin » sans libc ; le chemin garde ses « : » (D:\...).
 			void LireDepot(const char *v) {
@@ -523,6 +524,8 @@ namespace {
 				}
 				if (const char *v = env::GetEnvVar("NK_AGENT_AUTOSAVE"))
 					autosaveFrame = NkRefEntier(v);
+				if (const char *v = env::GetEnvVar("NK_AGENT_SELECTALL"))
+					selectAllFrame = NkRefEntier(v);
 			}
 	};
 
@@ -949,8 +952,8 @@ int nkmain(const NkEntryState &state) {
 
 	// Annulation d'un geste (Ctrl+Z) : restaure le modèle via board.Undo()
 	// puis réaligne textures[] et sources[] sur les `id` restaurés.
-	auto undoBoard = [&]() -> bool {
-		if (!board.CanUndo())
+	auto applyUndoRedo = [&](bool redo) -> bool {
+		if (!(redo ? board.CanRedo() : board.CanUndo()))
 			return false;
 		NkVector<uint32> oldIds;
 		for (usize i = 0; i < board.items.Size(); ++i)
@@ -959,7 +962,7 @@ int nkmain(const NkEntryState &state) {
 		for (usize i = 0; i < oldIds.Size(); ++i)
 			usedOld.PushBack(false);
 
-		if (!board.Undo())
+		if (!(redo ? board.Redo() : board.Undo()))
 			return false;
 
 		NkVector<NkTexture *> newTex;
@@ -993,10 +996,14 @@ int nkmain(const NkEntryState &state) {
 		sources = traits::NkMove(newSrc);
 		boardDirty = true;
 		titleCooldown = 0;
-		NkPrintfSortie("[NkRef] annulation (Ctrl+Z) : %u images sur la planche\n", (unsigned)board.items.Size());
+		NkPrintfSortie(redo ? "[NkRef] retablissement (Ctrl+Y) : %u images sur la planche\n"
+							: "[NkRef] annulation (Ctrl+Z) : %u images sur la planche\n",
+					   (unsigned)board.items.Size());
 		NkFflush(NkFlux::Sortie);
 		return true;
 	};
+	auto undoBoard = [&]() -> bool { return applyUndoRedo(false); };
+	auto redoBoard = [&]() -> bool { return applyUndoRedo(true); };
 
 	// Copier l'image ACTIVE dans le presse-papiers OS (SetClipboardImage —
 	// le chantier NKWindow sert dans les deux sens maintenant). Les pixels
@@ -1760,6 +1767,10 @@ int nkmain(const NkEntryState &state) {
 				const bool shift = kp->GetModifiers().shift;
 				if (k == NkKey::NK_DELETE) {
 					removeSelected();
+				} else if (k == NkKey::NK_Y && ctrl) {
+					redoBoard(); // Ctrl+Y : rétablit le geste annulé
+				} else if (k == NkKey::NK_Z && ctrl && shift) {
+					redoBoard(); // Ctrl+Maj+Z : autre raccourci classique de rétablissement
 				} else if (k == NkKey::NK_Z && ctrl) {
 					// Ctrl+Z : annule le dernier geste sur la sélection (ou le dernier trait).
 					if (!undoBoard() && !board.strokes.Empty()) {
@@ -1927,6 +1938,12 @@ int nkmain(const NkEntryState &state) {
 		}
 		if (agent.gridFrame > 0 && agentFrame == agent.gridFrame)
 			showGrid = agent.gridShow; // même état que la case / touche G
+		if (agent.selectAllFrame > 0 && agentFrame == agent.selectAllFrame) {
+			for (usize i = 0; i < board.items.Size(); ++i)
+				board.items[i].selected = true;
+			if (!board.items.Empty())
+				board.active = (int32)board.items.Size() - 1;
+		}
 		for (int32 i = 0; i < agent.alignCount; ++i)
 			if (agent.alignHooks[i].frame > 0 && agentFrame == agent.alignHooks[i].frame)
 				runAlignMode(agent.alignHooks[i].mode); // même chemin que le clavier / menu
@@ -2106,7 +2123,7 @@ int nkmain(const NkEntryState &state) {
 							const char *action, *keys;
 					};
 					static const Bind kBinds[] = {
-						{"Annuler un geste", "Ctrl+Z"}, {"Aligner (bords)", "Ctrl+flèches"},
+						{"Annuler / Retablir", "Ctrl+Z / Ctrl+Y"}, {"Aligner (bords)", "Ctrl+flèches"},
 						{"Redimensionner", "Ctrl+= / Ctrl+-"}, {"Enregistrer", "Ctrl+S"},
 						{"Coller une image", "Ctrl+V"},	   {"Copier selection", "Ctrl+C"},
 						{"Pack (rangement)", "Ctrl+P"},	   {"Crayon", "D"},
