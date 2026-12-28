@@ -51,3 +51,68 @@ with workspace("NkRef"):
             defines(["NDEBUG"])
             optimize("Speed")
             symbols(False)
+
+    # -------------------------------------------------------------------------
+    # Tests du projet (compilés par « jenga build », lancés par « jenga test »).
+    # Chaque suite est un exécutable console qui fournit son propre main() et
+    # retourne 0 si tout passe, 1 sinon (convention attendue par jenga test).
+    # -------------------------------------------------------------------------
+    with project("NkRefBoardTests"):
+        testsuite()
+        testownmain()
+        language("C++")
+        cppdialect("C++17")
+        location("%{wks.location}")
+        files(["tests/NkRefBoardTests.cpp"])
+        includedirs(["%{wks.location}/src"])
+        warnings("Default")
+        objdir("%{wks.location}/Build/Obj/%{cfg.buildcfg}-%{cfg.system}/%{prj.name}")
+        targetdir("%{wks.location}/Build/Bin/%{cfg.buildcfg}-%{cfg.system}/%{prj.name}")
+        usenkcanvasreseau()
+
+        with filter("system:Windows"):
+            usetoolchain("clang-mingw")
+            defines(["WIN32_LEAN_AND_MEAN", "_UNICODE", "UNICODE"])
+
+        with filter("system:Linux"):
+            usetoolchain("clang-native")
+
+        with filter("config:Debug"):
+            defines(["_DEBUG"])
+            optimize("Off")
+            symbols(True)
+
+        with filter("config:Release"):
+            defines(["NDEBUG"])
+            optimize("Speed")
+            symbols(False)
+
+    # Test de fermeture brutale sous Windows : lance NkRef.exe (déjà construit par
+    # jenga build), pose et aligne 3 images sans Ctrl+S, tue le processus puis
+    # vérifie la récupération à la réouverture. À lancer depuis la racine du dépôt.
+    with project("NkRefRecoveryTests"):
+        testsuite()
+        testownmain()
+        language("C++")
+        cppdialect("C++17")
+        location("%{wks.location}")
+        files(["tests/NkRefRecoveryTests.cpp"])
+        includedirs(["%{wks.location}/src"])
+        warnings("Default")
+        objdir("%{wks.location}/Build/Obj/%{cfg.buildcfg}-%{cfg.system}/%{prj.name}")
+        targetdir("%{wks.location}/Build/Bin/%{cfg.buildcfg}-%{cfg.system}/%{prj.name}")
+        usenkcanvasreseau()
+
+        with filter("system:Windows"):
+            usetoolchain("clang-mingw")
+            defines(["WIN32_LEAN_AND_MEAN", "_UNICODE", "UNICODE"])
+
+        with filter("config:Debug"):
+            defines(["_DEBUG"])
+            optimize("Off")
+            symbols(True)
+
+        with filter("config:Release"):
+            defines(["NDEBUG"])
+            optimize("Speed")
+            symbols(False)

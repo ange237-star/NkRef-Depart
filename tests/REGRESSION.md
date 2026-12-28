@@ -2,18 +2,22 @@
 
 Responsable de la branche : NGASSAM ANGE (`feature/alignement-raccourcis`).
 Règle respectée : **tous les tests sont écrits en C++ et n'utilisent aucune bibliothèque standard C++** (ni `std::`, ni `<cstdio>`, ni `<cstring>`) : uniquement les bibliothèques du moteur Nkentseu (`NkVector`, `NkString`, `NkImage`, `NkFile`, `NkDirectory`, `NkPath`, `NkPrintfSortie`, `NkSnprintf`, `env::SetEnvVar`, `NkChrono`, `NkRefSerialize`/`NkRefDeserialize`).
-Aucun script Python n'est utilisé pour compiler, lancer ou vérifier les tests.
+Aucun script externe (ni Python, ni script `.cmd` de compilation) n'est utilisé : la compilation et le lancement des tests passent uniquement par **Jenga**, l'outil de build officiel livré avec le moteur.
 
-## Commande unique
+## Commandes (Jenga)
 
 Depuis la racine du dépôt :
 
 ```bat
-C:\Outils\NKCode\tools\jenga.cmd build --config Debug
-tests\run_tests.cmd
+jenga build --config Debug
+jenga test --config Debug
 ```
 
-`tests/run_tests.cmd` compile `tests/NkRefBoardTests.cpp` et `tests/NkRefRecoveryTests.cpp` en deux exécutables console (`Build/Tests/*.exe`) avec le compilateur clang de NKCode et les `.lib` du kit `NKCanvasReseau` (dans l'ordre de lien déclaré dans `NKCanvasReseau.jenga`), puis les exécute. Si `NKCODE_TOOLS` n'est pas défini, le script utilise `C:\Outils\NKCode\tools` par défaut. Le script retourne un code de sortie `0` si et seulement si tous les tests passent.
+Les deux tests sont déclarés comme projets de test officiels dans `NkRef.jenga` (`testsuite()` avec `testownmain()` : `NkRefBoardTests` et `NkRefRecoveryTests`), liés avec `usenkcanvasreseau()` et le toolchain `clang-mingw` du kit, exactement comme NkRef.
+
+- `jenga build --config Debug` construit le programme `NkRef.exe` (`Build/Bin/Debug-Windows/NkRef/NkRef.exe`), dont a besoin le test de récupération.
+- `jenga test --config Debug` compile les deux projets de tests (exécutables générés dans `Build/Bin/Debug-Windows/NkRefBoardTests/` et `NkRefRecoveryTests/`), les exécute et affiche `All tests passed` pour chacun. Jenga retourne le code `0` si et seulement si toutes les suites passent.
+- Pour construire aussi les exécutables de test avec `jenga build` sans les lancer : `jenga build --config Debug --tests`.
 
 ## 1. Tests unitaires du modèle (`tests/NkRefBoardTests.cpp`)
 

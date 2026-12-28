@@ -33,6 +33,17 @@ est collaborateur. Les lignes de ce dépôt de départ ne comptent pour aucun me
 Build\Bin\Debug-Windows\NkRef\NkRef.exe
 ```
 
+## Lancer les tests (avec Jenga)
+
+Les suites de tests sont déclarées dans `NkRef.jenga` et compilées/lancées par Jenga, sans script externe :
+
+```bat
+jenga build --config Debug
+jenga test --config Debug
+```
+
+(`jenga` se trouve dans le dossier `tools/` de NKCode ; voir `tests/REGRESSION.md` pour le détail des vérifications.)
+
 ## Sous Linux (Ubuntu 24.04)
 
 Vérifié sous Ubuntu 24.04, avec le clang 18 d'Ubuntu. Les paquets de la machine d'essai :
