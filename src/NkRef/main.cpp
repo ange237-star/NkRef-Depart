@@ -66,6 +66,7 @@
 #include "NkRef/NkRefView.h"
 #include "NkRef/NkRefBoard.h"
 #include "NkRef/NkRefFile.h"
+#include "NkRef/NkRefRecovery.h"
 
 // (01/12/2026) Plus aucune bibliothèque standard dans NkRef : le dépôt de départ du projet de décembre d'AN 2
 // impose « aucune bibliothèque standard, nulle part ». Les trois en-têtes d'avant, gardés pour mémoire :
@@ -98,6 +99,18 @@ namespace {
 			while (s[n])
 				++n;
 		return n;
+	}
+
+	// Comparaison de deux chaînes terminées par '\0' (sans <cstring>).
+	bool NkRefStrEq(const char *a, const char *b) {
+		if (!a || !b)
+			return a == b;
+		for (usize i = 0;; ++i) {
+			if (a[i] != b[i])
+				return false;
+			if (a[i] == '\0')
+				return true;
+		}
 	}
 
 	// Comme atoi : espaces de tête sautés, un signe, puis les chiffres jusqu'au premier autre caractère.
@@ -294,6 +307,24 @@ namespace {
 			int32 depotFrame = -1;
 			int32 depotPx = 0, depotPy = 0;
 			char depotPath[520] = {};
+			// Jalon 4 : piloter alignement, annulation, échelle et copie de secours
+			// en passant par EXACTEMENT les mêmes fonctions que le clavier/menus.
+			struct AlignHook {
+					int32 frame = -1;
+					char mode[24] = {};
+			};
+			AlignHook alignHooks[kMax];
+			int32 alignCount = 0;
+			int32 undoFrames[kMax] = {};
+			int32 undoCount = 0;
+			struct ScaleHook {
+					int32 frame = -1;
+					float32 factor = 1.0f;
+			};
+			ScaleHook scaleHooks[kMax];
+			int32 scaleCount = 0;
+			int32 autosaveFrame = -1; ///< NK_AGENT_AUTOSAVE=n : écrit la copie de secours à la frame n
+			int32 selectAllFrame = -1; ///< NK_AGENT_SELECTALL=n : sélectionne toutes les images à la frame n
 
 			/// Lit « n:px:py:chemin » sans libc ; le chemin garde ses « : » (D:\...).
 			void LireDepot(const char *v) {
@@ -448,6 +479,53 @@ namespace {
 						gridShow = nb[1] != 0.0;
 					}
 				}
+				// "n:mode;n:mode" (left, right, top, bottom, center_h, center_v, dist_h, dist_v)
+				if (const char *v = env::GetEnvVar("NK_AGENT_ALIGN")) {
+					const char *tok = v;
+					while (tok && *tok && alignCount < kMax) {
+						const char *end = NkRefTrouver(tok, ';');
+						const char *c = NkRefTrouver(tok, ':');
+						if (c && (!end || c < end)) {
+							const usize mlen = end ? (usize)(end - (c + 1)) : NkRefLongueur(c + 1);
+							const usize n = mlen < sizeof(alignHooks[0].mode) - 1 ? mlen : sizeof(alignHooks[0].mode) - 1;
+							alignHooks[alignCount].frame = NkRefEntier(tok);
+							memory::NkMemCopy(alignHooks[alignCount].mode, c + 1, n);
+							alignHooks[alignCount].mode[n] = '\0';
+							++alignCount;
+						}
+						tok = end ? end + 1 : nullptr;
+					}
+				}
+				if (const char *v = env::GetEnvVar("NK_AGENT_UNDO")) {
+					const char *p = v;
+					while (*p && undoCount < kMax) {
+						undoFrames[undoCount++] = NkRefEntier(p);
+						while (*p && *p != ',')
+							++p;
+						if (*p == ',')
+							++p;
+					}
+				}
+				if (const char *v = env::GetEnvVar("NK_AGENT_SCALE")) {
+					const char *tok = v;
+					while (tok && *tok && scaleCount < kMax) {
+						const char *end = NkRefTrouver(tok, ';');
+						const char *c = NkRefTrouver(tok, ':');
+						if (c && (!end || c < end)) {
+							float64 factor[1] = {0.0};
+							if (NkRefNombres(c + 1, factor, 1) == 1) {
+								scaleHooks[scaleCount].frame = NkRefEntier(tok);
+								scaleHooks[scaleCount].factor = (float32)factor[0];
+								++scaleCount;
+							}
+						}
+						tok = end ? end + 1 : nullptr;
+					}
+				}
+				if (const char *v = env::GetEnvVar("NK_AGENT_AUTOSAVE"))
+					autosaveFrame = NkRefEntier(v);
+				if (const char *v = env::GetEnvVar("NK_AGENT_SELECTALL"))
+					selectAllFrame = NkRefEntier(v);
 			}
 	};
 
@@ -836,21 +914,96 @@ int nkmain(const NkEntryState &state) {
 	};
 
 	auto moveSelectionByPixels = [&](float32 dx, float32 dy) {
+		// En glisser souris continu, le snapshot est pris UNE fois au clic (press) ;
+		// pour un déplacement discret (hook NK_AGENT_MOVE), on le prend ici.
+		if (mode != NkMode::DragItems)
+			board.SaveUndoSnapshot();
 		board.MoveSelected({dx / view.zoom, dy / view.zoom});
+		boardDirty = true;
 	};
+
+	// Les textures retirées sont gardées de côté tant que l'application vit :
+	// si l'artiste annule un « Suppr » (Ctrl+Z), l'image revient avec sa texture
+	// et ses octets source. Libérées dans clearBoard et à la sortie.
+	NkVector<uint32> retiredIds;
+	NkVector<NkTexture *> retiredTextures;
+	NkVector<NkVector<uint8>> retiredSources;
 
 	auto removeSelected = [&]() {
 		NkVector<nkref::int32> removed;
-		board.RemoveSelected(removed);
+		NkVector<uint32> removedIds;
+		for (usize i = 0; i < board.items.Size(); ++i)
+			if (board.items[i].selected) {
+				removed.PushBack((int32)i);
+				removedIds.PushBack(board.items[i].id);
+			}
+		board.RemoveSelected(removed); // prend aussi la photo d'annulation
 		for (int32 k = (int32)removed.Size() - 1; k >= 0; --k) {
 			const usize idx = (usize)removed[(usize)k];
-			alloc.Delete(textures[idx]);
+			retiredIds.PushBack(removedIds[(usize)k]);
+			retiredTextures.PushBack(textures[idx]);
+			retiredSources.PushBack(traits::NkMove(sources[idx]));
 			textures.RemoveAt(idx);
 			sources.RemoveAt(idx);
 		}
 		if (!removed.Empty())
 			boardDirty = true;
 	};
+
+	// Annulation d'un geste (Ctrl+Z) : restaure le modèle via board.Undo()
+	// puis réaligne textures[] et sources[] sur les `id` restaurés.
+	auto applyUndoRedo = [&](bool redo) -> bool {
+		if (!(redo ? board.CanRedo() : board.CanUndo()))
+			return false;
+		NkVector<uint32> oldIds;
+		for (usize i = 0; i < board.items.Size(); ++i)
+			oldIds.PushBack(board.items[i].id);
+		NkVector<bool> usedOld;
+		for (usize i = 0; i < oldIds.Size(); ++i)
+			usedOld.PushBack(false);
+
+		if (!(redo ? board.Redo() : board.Undo()))
+			return false;
+
+		NkVector<NkTexture *> newTex;
+		NkVector<NkVector<uint8>> newSrc;
+		for (usize r = 0; r < board.items.Size(); ++r) {
+			const uint32 id = board.items[r].id;
+			int32 found = -1;
+			for (usize j = 0; j < oldIds.Size(); ++j)
+				if (!usedOld[j] && oldIds[j] == id) {
+					found = (int32)j;
+					break;
+				}
+			if (found >= 0) {
+				usedOld[(usize)found] = true;
+				newTex.PushBack(textures[(usize)found]);
+				newSrc.PushBack(traits::NkMove(sources[(usize)found]));
+			} else {
+				for (usize k = 0; k < retiredIds.Size(); ++k)
+					if (retiredIds[k] == id && retiredTextures[k]) {
+						newTex.PushBack(retiredTextures[k]);
+						newSrc.PushBack(traits::NkMove(retiredSources[k]));
+						retiredTextures[k] = nullptr; // réutilisé : ne plus libérer
+						break;
+					}
+			}
+		}
+		for (usize j = 0; j < textures.Size(); ++j)
+			if (!usedOld[j] && textures[j])
+				alloc.Delete(textures[j]);
+		textures = traits::NkMove(newTex);
+		sources = traits::NkMove(newSrc);
+		boardDirty = true;
+		titleCooldown = 0;
+		NkPrintfSortie(redo ? "[NkRef] retablissement (Ctrl+Y) : %u images sur la planche\n"
+							: "[NkRef] annulation (Ctrl+Z) : %u images sur la planche\n",
+					   (unsigned)board.items.Size());
+		NkFflush(NkFlux::Sortie);
+		return true;
+	};
+	auto undoBoard = [&]() -> bool { return applyUndoRedo(false); };
+	auto redoBoard = [&]() -> bool { return applyUndoRedo(true); };
 
 	// Copier l'image ACTIVE dans le presse-papiers OS (SetClipboardImage —
 	// le chantier NKWindow sert dans les deux sens maintenant). Les pixels
@@ -872,6 +1025,77 @@ int nkmain(const NkEntryState &state) {
 			logger.Info("[NkRef] image copiee au presse-papiers (%ux%u)", img.width, img.height);
 	};
 
+	// Presse-papiers INTERNE : Ctrl+C retient TOUTES les images sélectionnées
+	// (modèle + octets source), Ctrl+V les recolle même si le presse-papiers
+	// Windows est vide ou refuse l'image. On met quand même à jour le
+	// presse-papiers OS pour copier aussi vers d'autres logiciels.
+	NkVector<nkref::NkRefItem> clipItems;
+	NkVector<NkVector<uint8>> clipSources;
+	math::NkVec2f clipCenter{0.0f, 0.0f};
+	int32 pasteCount = 0;
+
+	auto copySelection = [&]() {
+		clipItems.Clear();
+		clipSources.Clear();
+		clipCenter = {0.0f, 0.0f};
+		pasteCount = 0;
+		for (usize i = 0; i < board.items.Size(); ++i)
+			if (board.items[i].selected) {
+				clipItems.PushBack(board.items[i]);
+				clipSources.PushBack(sources[i]);
+				clipCenter.x += board.items[i].pos.x;
+				clipCenter.y += board.items[i].pos.y;
+			}
+		if (!clipItems.Empty()) {
+			clipCenter.x /= (float32)clipItems.Size();
+			clipCenter.y /= (float32)clipItems.Size();
+		}
+		copyActive();
+		if (!clipItems.Empty())
+			logger.Info("[NkRef] copie de %u image(s) (presse-papiers interne)", (unsigned)clipItems.Size());
+	};
+
+	auto pasteInternalOrClipboard = [&](const math::NkVec2f &worldCursor) {
+		if (clipItems.Empty()) {
+			pasteClipboard(worldCursor); // repli : image du presse-papiers Windows
+			return;
+		}
+		board.SaveUndoSnapshot();
+		board.ClearSelection();
+		// Décalage léger à chaque collage successif pour ne pas empiler au pixel près.
+		const float32 shift = 16.0f * (float32)(pasteCount + 1);
+		++pasteCount;
+		for (usize i = 0; i < clipItems.Size() && i < clipSources.Size(); ++i) {
+			const nkref::NkRefItem &ci = clipItems[i];
+			NkImage img;
+			NkTexture *tex = nullptr;
+			if (!clipSources[i].Empty() && img.LoadFromMemory(clipSources[i].Data(), (usize)clipSources[i].Size())) {
+				tex = alloc.New<NkTexture>();
+				if (tex && !tex->LoadFromImage(*target.GetRenderer(), img)) {
+					alloc.Delete(tex);
+					tex = nullptr;
+				}
+			}
+			if (!tex)
+				continue;
+			const math::NkVec2f p{worldCursor.x + (ci.pos.x - clipCenter.x) + shift,
+								  worldCursor.y + (ci.pos.y - clipCenter.y) + shift};
+			board.AddItem(p, ci.texW, ci.texH, ci.sourcePath);
+			nkref::NkRefItem &ni = board.items[board.items.Size() - 1];
+			ni.scale = ci.scale;
+			ni.rotationDeg = ci.rotationDeg;
+			ni.opacity = ci.opacity;
+			ni.mirrorX = ci.mirrorX;
+			ni.mirrorY = ci.mirrorY;
+			ni.selected = true;
+			board.active = (int32)board.items.Size() - 1;
+			textures.PushBack(tex);
+			sources.PushBack(clipSources[i]);
+		}
+		boardDirty = true;
+		logger.Info("[NkRef] collage de %u image(s) depuis le presse-papiers interne", (unsigned)clipItems.Size());
+	};
+
 	auto reorderActive = [&](bool up) {
 		const int32 old = board.active;
 		const int32 other = board.RaiseActive(up);
@@ -884,6 +1108,35 @@ int nkmain(const NkEntryState &state) {
 			sources[(usize)other] = traits::NkMove(tmpSrc);
 			boardDirty = true;
 		}
+	};
+
+	auto applyAlign = [&](nkref::NkRefBoard::NkRefAlign m) {
+		if (board.AlignSelected(m))
+			boardDirty = true;
+	};
+	auto applyDistributeH = [&]() {
+		if (board.DistributeHorizontal())
+			boardDirty = true;
+	};
+	auto applyDistributeV = [&]() {
+		if (board.DistributeVertical())
+			boardDirty = true;
+	};
+	auto applyScale = [&](float32 factor) {
+		if (board.ScaleSelected(factor))
+			boardDirty = true;
+	};
+	// Porte unique pour les hooks d'agent : mêmes méthodes du modèle que le clavier.
+	auto runAlignMode = [&](const char *m) {
+		using A = nkref::NkRefBoard::NkRefAlign;
+		if (NkRefStrEq(m, "left")) applyAlign(A::Left);
+		else if (NkRefStrEq(m, "right")) applyAlign(A::Right);
+		else if (NkRefStrEq(m, "top")) applyAlign(A::Top);
+		else if (NkRefStrEq(m, "bottom")) applyAlign(A::Bottom);
+		else if (NkRefStrEq(m, "center_h")) applyAlign(A::CenterHorizontal);
+		else if (NkRefStrEq(m, "center_v")) applyAlign(A::CenterVertical);
+		else if (NkRefStrEq(m, "dist_h")) applyDistributeH();
+		else if (NkRefStrEq(m, "dist_v")) applyDistributeV();
 	};
 
 	// ── Fenêtre sans bordure : en-tête escamotable + bords de resize ────────
@@ -952,8 +1205,9 @@ int nkmain(const NkEntryState &state) {
 		if (px >= ctxMenuPix.x && px <= ctxMenuPix.x + kMenuW && py >= ctxMenuPix.y &&
 			py <= ctxMenuPix.y + kMenuH)
 			return true;
+		const float32 subH = ctxSub == 4 ? 370.0f : kSubH;
 		if (ctxSub != 0 && px >= ctxMenuPix.x + kMenuW && px <= ctxMenuPix.x + kMenuW + kSubW &&
-			py >= ctxMenuPix.y && py <= ctxMenuPix.y + kSubH)
+			py >= ctxMenuPix.y && py <= ctxMenuPix.y + subH)
 			return true;
 		return false;
 	};
@@ -1053,6 +1307,10 @@ int nkmain(const NkEntryState &state) {
 		boardDirty = false;
 		titleCooldown = 0;
 		addRecent(path);
+		// Le travail est désormais enregistré dans un vrai .nkref : l'ancienne
+		// copie de secours n'a plus lieu d'être (les prochaines modifications
+		// non enregistrées en écriront une nouvelle automatiquement).
+		nkref::NkRefRecoveryClear();
 		NkPrintfSortie("[NkRef] planche enregistree -> %s (%u octets)\n", path.CStr(), (unsigned)out.Size());
 		return true;
 	};
@@ -1075,9 +1333,16 @@ int nkmain(const NkEntryState &state) {
 			alloc.Delete(textures[i]);
 		textures.Clear();
 		sources.Clear();
+		for (usize i = 0; i < retiredTextures.Size(); ++i)
+			if (retiredTextures[i])
+				alloc.Delete(retiredTextures[i]);
+		retiredIds.Clear();
+		retiredTextures.Clear();
+		retiredSources.Clear();
 		board.items.Clear();
 		board.strokes.Clear();
 		board.active = -1;
+		board.ClearUndo();
 	};
 
 	auto openBoardFrom = [&](const NkString &path) -> bool {
@@ -1130,6 +1395,7 @@ int nkmain(const NkEntryState &state) {
 			sources.PushBack(traits::NkMove(li.src));
 		}
 		board.strokes = traits::NkMove(strokes);
+		board.ReindexIds();
 		view = loadedView;
 		showGrid = loadedGrid;
 		if (loadedDark != darkTheme) {
@@ -1141,6 +1407,7 @@ int nkmain(const NkEntryState &state) {
 		boardDirty = false;
 		titleCooldown = 0;
 		addRecent(path);
+		nkref::NkRefRecoveryClear();
 		NkPrintfSortie("[NkRef] planche ouverte <- %s (%u images)\n", path.CStr(), (unsigned)board.items.Size());
 		return true;
 	};
@@ -1185,7 +1452,77 @@ int nkmain(const NkEntryState &state) {
 		boardPath = NkString();
 		boardDirty = false;
 		titleCooldown = 0;
+		nkref::NkRefRecoveryClear(); // nouvelle planche voulue : ne pas ressusciter l'ancienne
 	};
+
+	// ── Récupération après fermeture brutale (jalon 4) ────────────────────────
+	// Si une copie de secours existe encore au lancement, c'est que le processus
+	// précédent n'a pas traversé la fin normale de main (crash, coupure, Fin de
+	// tâche). On la recharge AVANT d'ouvrir un autre fichier.
+	auto tryRecoverBoard = [&]() -> bool {
+		if (!nkref::NkRefRecoveryExists())
+			return false;
+		const nkref::NkRefRecoveryPaths rp = nkref::NkRefRecoveryGetPaths();
+		NkVector<nk_uint8> bytes = NkFile::ReadAllBytes(rp.snapshot);
+		NkVector<nkref::NkRefLoadedItem> items;
+		NkVector<nkref::NkRefStroke> strokes;
+		nkref::NkRefView loadedView;
+		bool loadedDark = darkTheme, loadedGrid = showGrid;
+		if (bytes.Empty() ||
+			!nkref::NkRefDeserialize(bytes.Data(), (usize)bytes.Size(), items, strokes, loadedView, loadedDark, loadedGrid)) {
+			logger.Warn("[NkRef] copie de secours illisible, ignoree");
+			return false;
+		}
+		clearBoard();
+		for (usize i = 0; i < items.Size(); ++i) {
+			nkref::NkRefLoadedItem &li = items[i];
+			NkImage img;
+			NkTexture *tex = nullptr;
+			if (!li.src.Empty() && img.LoadFromMemory(li.src.Data(), (usize)li.src.Size())) {
+				tex = alloc.New<NkTexture>();
+				if (tex && !tex->LoadFromImage(*target.GetRenderer(), img)) {
+					alloc.Delete(tex);
+					tex = nullptr;
+				}
+			}
+			if (!tex) {
+				logger.Warn("[NkRef] image %u de la copie de secours illisible, ignoree", (unsigned)i);
+				continue;
+			}
+			board.items.PushBack(li.item);
+			textures.PushBack(tex);
+			sources.PushBack(traits::NkMove(li.src));
+		}
+		board.strokes = traits::NkMove(strokes);
+		board.ReindexIds();
+		view = loadedView;
+		showGrid = loadedGrid;
+		if (loadedDark != darkTheme) {
+			darkTheme = loadedDark;
+			th = darkTheme ? MakeDarkColors() : MakeLightColors();
+			ApplyGuiTheme(gui, darkTheme);
+		}
+		boardPath = nkref::NkRefRecoveryOriginalPath(); // Ctrl+S enregistrera au bon endroit
+		boardDirty = true; // étoile au titre : l'artiste sait que ce travail est à confirmer
+		titleCooldown = 0;
+		// On NE supprime PAS la copie ici : elle reste sur disque jusqu'à la
+		// fermeture propre ou la prochaine copie périodique (si ça recrasse tout de suite,
+		// le travail n'est pas reperdu).
+		NkPrintfSortie("[NkRef] recuperation apres fermeture inattendue : %u images restaurees depuis la copie de secours\n",
+					   (unsigned)board.items.Size());
+		NkFflush(NkFlux::Sortie);
+		logger.Info("[NkRef] planche recuperee apres fermeture inattendue (%u images)", (unsigned)board.items.Size());
+		return true;
+	};
+
+	tryRecoverBoard();
+	float32 autosaveTimer = 0.0f; // secondes écoulées depuis la dernière copie
+	float32 autosaveInterval = 2.0f; // intervalle entre deux copies quand boardDirty
+	if (const char *iv = env::GetEnvVar("NK_REF_AUTOSAVE_SEC")) {
+		const int32 secs = NkRefEntier(iv);
+		if (secs >= 1)
+			autosaveInterval = (float32)secs;
+	}
 
 	// Position pixel de la poignée de rotation de l'item actif (au-dessus du
 	// milieu du bord haut, à 26 px écran — constant quel que soit le zoom).
@@ -1297,6 +1634,7 @@ int nkmain(const NkEntryState &state) {
 						for (int32 k = 0; k < 4 && !onHandle; ++k) {
 							const math::NkVec2f hp = view.WorldToPixel(c[k], vp);
 							if (math::NkAbs(hp.x - px) <= 7.0f && math::NkAbs(hp.y - py) <= 7.0f) {
+								board.SaveUndoSnapshot();
 								mode = NkMode::ScaleCorner;
 								grabCorner = k;
 								grabAnchorWorld = c[(k + 2) % 4]; // le coin OPPOSÉ ne bouge pas
@@ -1313,6 +1651,7 @@ int nkmain(const NkEntryState &state) {
 						if (!onHandle) {
 							const math::NkVec2f rh = rotationHandlePix(it, vp);
 							if (math::NkAbs(rh.x - px) <= 8.0f && math::NkAbs(rh.y - py) <= 8.0f) {
+								board.SaveUndoSnapshot();
 								mode = NkMode::Rotate;
 								grabRotDeg = it.rotationDeg;
 								const math::NkVec2f mw2 = view.PixelToWorld({px, py}, vp);
@@ -1328,6 +1667,7 @@ int nkmain(const NkEntryState &state) {
 					if (!onHandle) {
 						const int32 hit = selectAtPixel(px, py, ctrl);
 						if (hit >= 0) {
+							board.SaveUndoSnapshot();
 							mode = NkMode::DragItems;
 						} else if (ctrl || !dragEmptyMovesWindow) {
 							mode = NkMode::RectSelect;
@@ -1424,8 +1764,33 @@ int nkmain(const NkEntryState &state) {
 			if (auto *kp = ev->As<NkKeyPressEvent>()) {
 				const NkKey k = kp->GetKey();
 				const bool ctrl = kp->GetModifiers().ctrl;
+				const bool shift = kp->GetModifiers().shift;
 				if (k == NkKey::NK_DELETE) {
 					removeSelected();
+				} else if (k == NkKey::NK_Y && ctrl) {
+					redoBoard(); // Ctrl+Y : rétablit le geste annulé
+				} else if (k == NkKey::NK_Z && ctrl && shift) {
+					redoBoard(); // Ctrl+Maj+Z : autre raccourci classique de rétablissement
+				} else if (k == NkKey::NK_Z && ctrl) {
+					// Ctrl+Z : annule le dernier geste sur la sélection (ou le dernier trait).
+					if (!undoBoard() && !board.strokes.Empty()) {
+						board.UndoStroke();
+						boardDirty = true;
+					}
+				} else if (ctrl && k == NkKey::NK_LEFT) {
+					if (shift) applyAlign(nkref::NkRefBoard::NkRefAlign::CenterVertical);
+					else applyAlign(nkref::NkRefBoard::NkRefAlign::Left);
+				} else if (ctrl && k == NkKey::NK_RIGHT) {
+					applyAlign(nkref::NkRefBoard::NkRefAlign::Right);
+				} else if (ctrl && k == NkKey::NK_UP) {
+					if (shift) applyAlign(nkref::NkRefBoard::NkRefAlign::CenterHorizontal);
+					else applyAlign(nkref::NkRefBoard::NkRefAlign::Top);
+				} else if (ctrl && k == NkKey::NK_DOWN) {
+					applyAlign(nkref::NkRefBoard::NkRefAlign::Bottom);
+				} else if (ctrl && (k == NkKey::NK_EQUALS || k == NkKey::NK_NUMPAD_ADD)) {
+					applyScale(1.1f); // redimensionnement clavier : Ctrl + « = / + »
+				} else if (ctrl && (k == NkKey::NK_MINUS || k == NkKey::NK_NUMPAD_SUB)) {
+					applyScale(1.0f / 1.1f); // redimensionnement clavier : Ctrl + « - »
 				} else if (k == NkKey::NK_X && board.HasSelection()) {
 					board.MirrorSelected(true);
 					boardDirty = true;
@@ -1437,9 +1802,12 @@ int nkmain(const NkEntryState &state) {
 				} else if (k == NkKey::NK_PAGE_DOWN) {
 					reorderActive(false);
 				} else if (k == NkKey::NK_V && ctrl) {
-					pasteClipboard(view.PixelToWorld(mousePix, vp));
+					if (shift)
+						pasteClipboard(view.PixelToWorld(mousePix, vp)); // Ctrl+Maj+V = collage OS direct
+					else
+						pasteInternalOrClipboard(view.PixelToWorld(mousePix, vp));
 				} else if (k == NkKey::NK_C && ctrl) {
-					copyActive();
+					copySelection();
 				} else if (k == NkKey::NK_S && ctrl) {
 					if (kp->GetModifiers().shift)
 						doSaveAs();
@@ -1570,6 +1938,25 @@ int nkmain(const NkEntryState &state) {
 		}
 		if (agent.gridFrame > 0 && agentFrame == agent.gridFrame)
 			showGrid = agent.gridShow; // même état que la case / touche G
+		if (agent.selectAllFrame > 0 && agentFrame == agent.selectAllFrame) {
+			for (usize i = 0; i < board.items.Size(); ++i)
+				board.items[i].selected = true;
+			if (!board.items.Empty())
+				board.active = (int32)board.items.Size() - 1;
+		}
+		for (int32 i = 0; i < agent.alignCount; ++i)
+			if (agent.alignHooks[i].frame > 0 && agentFrame == agent.alignHooks[i].frame)
+				runAlignMode(agent.alignHooks[i].mode); // même chemin que le clavier / menu
+		for (int32 i = 0; i < agent.undoCount; ++i)
+			if (agent.undoFrames[i] > 0 && agentFrame == agent.undoFrames[i])
+				undoBoard(); // même chemin que Ctrl+Z
+		for (int32 i = 0; i < agent.scaleCount; ++i)
+			if (agent.scaleHooks[i].frame > 0 && agentFrame == agent.scaleHooks[i].frame)
+				applyScale(agent.scaleHooks[i].factor); // même chemin que Ctrl+= / Ctrl+-
+		if (agent.autosaveFrame > 0 && agentFrame == agent.autosaveFrame) {
+			if (boardDirty && nkref::NkRefRecoveryWrite(board, view, darkTheme, showGrid, sources, boardPath))
+				NkPrintfSortie("[NkRef] copie de secours ecrite (declenchement test)\n");
+		}
 
 		// ── NKGui : le tiroir de propriétés (logique seulement, rendu au Submit) ──
 		gui.viewW = (int32)sz.x;
@@ -1736,7 +2123,9 @@ int nkmain(const NkEntryState &state) {
 							const char *action, *keys;
 					};
 					static const Bind kBinds[] = {
-						{"Coller une image", "Ctrl+V"},	   {"Copier l'image active", "Ctrl+C"},
+						{"Annuler / Retablir", "Ctrl+Z / Ctrl+Y"}, {"Aligner (bords)", "Ctrl+flèches"},
+						{"Redimensionner", "Ctrl+= / Ctrl+-"}, {"Enregistrer", "Ctrl+S"},
+						{"Coller une image", "Ctrl+V"},	   {"Copier selection", "Ctrl+C"},
 						{"Pack (rangement)", "Ctrl+P"},	   {"Crayon", "D"},
 						{"Miroir X / Y", "X / Y"},		   {"Supprimer", "Suppr"},
 						{"Ordre : monter/descendre", "PgUp / PgDn"},
@@ -1797,6 +2186,12 @@ int nkmain(const NkEntryState &state) {
 				if (nkgui::Button(gui, "Pack  (Ctrl+P)")) {
 					board.Pack(16.0f);
 					boardDirty = true;
+					ctxMenuOpen = false;
+				}
+				if (board.HasSelection() && nkgui::Button(gui, ctxSub == 4 ? "Aligner / Repartir  <" : "Aligner / Repartir  >"))
+					ctxSub = (ctxSub == 4) ? 0 : 4;
+				if (board.CanUndo() && nkgui::Button(gui, "Annuler  (Ctrl+Z)")) {
+					undoBoard();
 					ctxMenuOpen = false;
 				}
 				if (nkgui::Button(gui, "Origine  (Debut)")) {
@@ -1875,6 +2270,22 @@ int nkmain(const NkEntryState &state) {
 					}
 					nkgui::EndPanel(gui);
 				}
+			} else if (ctxSub == 4) {
+				const nkgui::NkRect sr{ctxMenuPix.x + kMenuW, ctxMenuPix.y, kSubW + 20.0f, 370.0f};
+				if (nkgui::BeginPanel(gui, "Aligner", sr)) {
+					using A = nkref::NkRefBoard::NkRefAlign;
+					if (nkgui::Button(gui, "Gauche  (Ctrl+fleche gauche)")) applyAlign(A::Left);
+					if (nkgui::Button(gui, "Droite  (Ctrl+fleche droite)")) applyAlign(A::Right);
+					if (nkgui::Button(gui, "Haut  (Ctrl+fleche haut)")) applyAlign(A::Top);
+					if (nkgui::Button(gui, "Bas  (Ctrl+fleche bas)")) applyAlign(A::Bottom);
+					if (nkgui::Button(gui, "Centre horizontal")) applyAlign(A::CenterHorizontal);
+					if (nkgui::Button(gui, "Centre vertical")) applyAlign(A::CenterVertical);
+					if (nkgui::Button(gui, "Repartir horizontalement")) applyDistributeH();
+					if (nkgui::Button(gui, "Repartir verticalement")) applyDistributeV();
+					if (nkgui::Button(gui, "Plus grand  (Ctrl+=)")) applyScale(1.1f);
+					if (nkgui::Button(gui, "Plus petit  (Ctrl+-)")) applyScale(1.0f / 1.1f);
+					nkgui::EndPanel(gui);
+				}
 			} else if (ctxSub == 3 && board.active >= 0 && board.active < (int32)board.items.Size()) {
 				const nkgui::NkRect sr{ctxMenuPix.x + kMenuW, ctxMenuPix.y, kSubW, kSubH};
 				if (nkgui::BeginPanel(gui, "Image", sr)) {
@@ -1897,6 +2308,24 @@ int nkmain(const NkEntryState &state) {
 				}
 			}
 		}
+		// ── Copie de secours automatique (jalon 4) ────────────────────────
+		// Pendant que l'artiste travaille sans enregistrer (boardDirty), on
+		// écrit tout seul la planche entière au format .nkref toutes les
+		// quelques secondes. Si le courant coupe ou qu'on tue le processus,
+		// cette copie reste sur le disque et sera retrouvée au prochain lancement.
+		autosaveTimer += dt;
+		if (autosaveTimer >= autosaveInterval) {
+			autosaveTimer = 0.0f;
+			if (boardDirty) {
+				if (nkref::NkRefRecoveryWrite(board, view, darkTheme, showGrid, sources, boardPath)) {
+					NkPrintfSortie("[NkRef] copie de secours automatique -> %u images\n", (unsigned)board.items.Size());
+					NkFflush(NkFlux::Sortie);
+				} else {
+					logger.Warn("[NkRef] echec de l'ecriture de la copie de secours automatique");
+				}
+			}
+		}
+
 		// ── Fermer sans perdre : toute demande de sortie passe par ici ──────
 		//
 		// Retour d'usage du 14/09 : « Fermer NkRef ne ferme rien », puis
@@ -2308,10 +2737,19 @@ int nkmain(const NkEntryState &state) {
 		NkChrono::Sleep(8.0);
 	}
 
+	// Arrivée ICI = fermeture normale (pas un crash / Fin de tâche) : la copie
+	// de secours n'est plus nécessaire, on la retire pour ne pas proposer une
+	// fausse récupération au prochain lancement.
+	nkref::NkRefRecoveryClear();
+
 	// Libération des textures AVANT la mort du contexte GL (target vit encore).
 	for (usize i = 0; i < textures.Size(); ++i)
 		alloc.Delete(textures[i]);
 	textures.Clear();
+	for (usize i = 0; i < retiredTextures.Size(); ++i)
+		if (retiredTextures[i])
+			alloc.Delete(retiredTextures[i]);
+	retiredTextures.Clear();
 
 	// PAS de window.Close() explicite ici : `target` (déclaré APRÈS `window`)
 	// doit mourir AVANT la fenêtre — glXDestroyContext sur un Display X11 déjà
