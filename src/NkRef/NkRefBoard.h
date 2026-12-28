@@ -440,13 +440,20 @@ namespace nkref {
 				st.strokes = strokes;
 				st.active = active;
 				mUndoStack.PushBack(st);
+				mRedoStack.Clear(); // un nouveau geste efface la branche à rétablir
 			}
 
 			bool CanUndo() const { return !mUndoStack.Empty(); }
+			bool CanRedo() const { return !mRedoStack.Empty(); }
 
 			bool Undo() {
 				if (mUndoStack.Empty())
 					return false;
+				NkRefUndoState cur;
+				cur.items = items;
+				cur.strokes = strokes;
+				cur.active = active;
+				mRedoStack.PushBack(cur); // l'état qu'on quitte pourra être rétabli
 				const NkRefUndoState st = mUndoStack[mUndoStack.Size() - 1];
 				mUndoStack.RemoveAt(mUndoStack.Size() - 1);
 				items = st.items;
@@ -457,7 +464,29 @@ namespace nkref {
 				return true;
 			}
 
-			void ClearUndo() { mUndoStack.Clear(); }
+			/// Rétablit le dernier geste annulé (Ctrl+Y ou Ctrl+Maj+Z).
+			bool Redo() {
+				if (mRedoStack.Empty())
+					return false;
+				NkRefUndoState cur;
+				cur.items = items;
+				cur.strokes = strokes;
+				cur.active = active;
+				mUndoStack.PushBack(cur);
+				const NkRefUndoState st = mRedoStack[mRedoStack.Size() - 1];
+				mRedoStack.RemoveAt(mRedoStack.Size() - 1);
+				items = st.items;
+				strokes = st.strokes;
+				active = st.active;
+				if (active >= (int32)items.Size())
+					active = -1;
+				return true;
+			}
+
+			void ClearUndo() {
+				mUndoStack.Clear();
+				mRedoStack.Clear();
+			}
 
 			/// Réattribue des identifiants uniques (après ouverture d'un .nkref,
 			/// où l'identifiant n'est pas sérialisé : sinon tous les items auraient id=0).
@@ -665,6 +694,7 @@ namespace nkref {
 		private:
 			uint32 mNextId = 1;
 			NkVector<NkRefUndoState> mUndoStack;
+			NkVector<NkRefUndoState> mRedoStack;
 	};
 
 } // namespace nkref
